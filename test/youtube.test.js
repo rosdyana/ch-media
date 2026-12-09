@@ -612,3 +612,205 @@ test('transcribeYoutube: captions and ASR both fail -> 422 combining both reason
     },
   );
 });
+
+// ── description-only fallback ───────────────────────────────────────────────
+// When ASR ran cleanly and found no speech (or the audio is over the duration
+// cap), a video with a real description returns title + description instead of
+// a 422. Every other failure still throws as before.
+
+/** Apply cfg overrides for one test and restore exactly the keys that were changed. */
+function withCfg(t, overrides) {
+  const prev = {};
+  for (const key of Object.keys(overrides)) prev[key] = cfg[key];
+  Object.assign(cfg, overrides);
+  t.after(() => Object.assign(cfg, prev));
+}
+
+const DESCRIPTION_TEXT = 'Model X-100 with 32GB RAM, 1TB SSD, RTX 5090 graphics.';
+
+/** Metadata for a narration-free demo: no caption tracks, a real description. */
+function metaWithDescription(extra = {}) {
+  return {
+    title: 'X-100 Demo',
+    id: 'abc',
+    duration: 60,
+    description: DESCRIPTION_TEXT,
+    subtitles: {},
+    automatic_captions: {},
+    ...extra,
+  };
+}
+
+test('transcribeYoutube: ASR finds no speech, metadata has a description → description result', async (t) => {
+  withAsr(t);
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) return { stdout: JSON.stringify(metaWithDescription()) };
+    if (args.includes('--write-subs')) return { stdout: '' };
+    if (args.includes('-x')) {
+      await fsp.writeFile(path.join(outDirFromArgs(args), 'vid.wav'), 'fake-wav');
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+  t.mock.method(whisper, 'transcribeAudio', async () => ({ text: '', language: 'en' }));
+
+  const result = await transcribeYoutube('https://www.youtube.com/watch?v=abc');
+  assert.strictEqual(result.source, 'description');
+  assert.strictEqual(result.language, null);
+  assert.strictEqual(result.title, 'X-100 Demo');
+  assert.match(result.text, /^Title: X-100 Demo/);
+  assert.ok(result.text.includes(`Description: ${DESCRIPTION_TEXT}`));
+  assert.ok(result.text.includes('Transcript: none (no captions and no detectable speech in the video).'));
+  assert.strictEqual(result.meta.hasTranscript, false);
+  assert.strictEqual(result.meta.transcriptSource, 'description');
+  assert.strictEqual(result.meta.description, DESCRIPTION_TEXT);
+  assert.match(result.meta.noTranscriptReason, /ASR produced no text/);
+});
+
+test('transcribeYoutube: audio over the duration cap, with a description → description result', async (t) => {
+  withAsr(t);
+  withCfg(t, { ASR_MAX_DURATION_SEC: 10 });
+  let audioAttempts = 0;
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) {
+      return { stdout: JSON.stringify(metaWithDescription({ duration: 600 })) };
+    }
+    if (args.includes('-x')) {
+      audioAttempts += 1;
+      return { stdout: '' };
+    }
+    if (args.includes('--write-subs')) return { stdout: '' };
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+
+  const result = await transcribeYoutube('https://www.youtube.com/watch?v=abc');
+  assert.strictEqual(result.source, 'description');
+  assert.ok(result.text.includes('Transcript: none (no captions; audio too long to transcribe).'));
+  assert.strictEqual(result.meta.hasTranscript, false);
+  assert.match(result.meta.noTranscriptReason, /ASR skipped: .*ASR_MAX_DURATION_SEC/);
+  assert.strictEqual(audioAttempts, 0, 'the cap refuses the download, as before');
+});
+
+test('transcribeYoutube: ASR finds no speech and the description is empty → still 422', async (t) => {
+  withAsr(t);
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) {
+      return { stdout: JSON.stringify(metaWithDescription({ description: '   ' })) };
+    }
+    if (args.includes('--write-subs')) return { stdout: '' };
+    if (args.includes('-x')) {
+      await fsp.writeFile(path.join(outDirFromArgs(args), 'vid.wav'), 'fake-wav');
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+  t.mock.method(whisper, 'transcribeAudio', async () => ({ text: '', language: 'en' }));
+
+  await assert.rejects(
+    () => transcribeYoutube('https://www.youtube.com/watch?v=abc'),
+    (err) => {
+      assert.strictEqual(err.statusCode, 422);
+      assert.strictEqual(err.retryable, false);
+      assert.match(err.message, /ASR produced no text/);
+      return true;
+    },
+  );
+});
+
+test('transcribeYoutube: ASR throws (not a rate limit) → still rejects, no description returned', async (t) => {
+  withAsr(t);
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) return { stdout: JSON.stringify(metaWithDescription()) };
+    if (args.includes('--write-subs')) return { stdout: '' };
+    if (args.includes('-x')) {
+      await fsp.writeFile(path.join(outDirFromArgs(args), 'vid.wav'), 'fake-wav');
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+  t.mock.method(whisper, 'transcribeAudio', async () => {
+    throw new Error('whisper crashed');
+  });
+
+  await assert.rejects(
+    () => transcribeYoutube('https://www.youtube.com/watch?v=abc'),
+    (err) => {
+      assert.strictEqual(err.statusCode, 422);
+      assert.strictEqual(err.retryable, false);
+      assert.match(err.message, /ASR failed: whisper crashed/);
+      return true;
+    },
+  );
+});
+
+test('transcribeYoutube: a caption 429 with empty ASR stays a retryable 429, even with a description', async (t) => {
+  withAsr(t);
+  let audioAttempts = 0;
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) {
+      return { stdout: JSON.stringify({ ...META_WITH_EN_CAPTIONS, description: DESCRIPTION_TEXT }) };
+    }
+    if (args.includes('--write-subs')) {
+      throw new ytdlp.MediaError('yt-dlp failed: HTTP Error 429: Too Many Requests');
+    }
+    if (args.includes('-x')) {
+      audioAttempts += 1;
+      return { stdout: '' };
+    }
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+
+  await assert.rejects(
+    () => transcribeYoutube('https://www.youtube.com/watch?v=abc'),
+    (err) => {
+      assert.strictEqual(err.statusCode, 429);
+      assert.strictEqual(err.retryable, true);
+      return true;
+    },
+  );
+  assert.strictEqual(audioAttempts, 0, 'a rate limit must not trigger an audio download');
+});
+
+test('transcribeYoutube: a rate-limited audio download with a description stays a 429', async (t) => {
+  withAsr(t);
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) return { stdout: JSON.stringify(metaWithDescription()) };
+    if (args.includes('--write-subs')) return { stdout: '' };
+    if (args.includes('-x')) throw new ytdlp.MediaError('yt-dlp failed: HTTP Error 429: Too Many Requests');
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+
+  await assert.rejects(
+    () => transcribeYoutube('https://www.youtube.com/watch?v=abc'),
+    (err) => {
+      assert.strictEqual(err.statusCode, 429);
+      assert.strictEqual(err.retryable, true);
+      return true;
+    },
+  );
+});
+
+test('transcribeYoutube: ASR disabled with a description → still 422', async (t) => {
+  withCfg(t, { ASR_ENABLED: false });
+
+  t.mock.method(ytdlp, 'runYtDlp', async (args) => {
+    if (args.includes('--dump-single-json')) return { stdout: JSON.stringify(metaWithDescription()) };
+    if (args.includes('--write-subs')) return { stdout: '' };
+    throw new Error(`unexpected runYtDlp args: ${JSON.stringify(args)}`);
+  });
+
+  await assert.rejects(
+    () => transcribeYoutube('https://www.youtube.com/watch?v=abc'),
+    (err) => {
+      assert.strictEqual(err.statusCode, 422);
+      assert.match(err.message, /ASR disabled/);
+      return true;
+    },
+  );
+});

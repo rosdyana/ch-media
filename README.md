@@ -123,7 +123,16 @@ stays synchronous — it's a fast metadata lookup, not worth a queue round-trip.
   - **`force: true`** (optional body field, literal boolean only) discards the cached result
     and re-runs the video — e.g. after updating yt-dlp. A job that is still
     queued/processing is joined as usual rather than run twice.
-  - `source` = `"captions"` or `"asr"`.
+  - `source` = `"captions"`, `"asr"`, or `"description"`.
+  - **`source: "description"`** is a normal **done** job, not a 422. It is returned when there is
+    no transcript because the video has no narration: ASR ran cleanly and found no speech, or
+    the audio is over the ASR duration cap, **and** the metadata has a non-empty description.
+    The text is `Title: …`, `Description: …`, then `Transcript: none (…)`. `language` is `null`
+    unless the metadata sets one. `meta.hasTranscript` is `false`, `meta.transcriptSource` is
+    `"description"`, and `meta.noTranscriptReason` holds the reasons no transcript was found
+    (the same text the 422 would have carried). An ASR error, a rate limit, a metadata failure,
+    disabled ASR or an empty description still fails with the 422/429 below, so those stay
+    retryable and are never cached as a description.
   - Prefers yt-dlp captions. The metadata step decides which caption language to ask for
     (see [Requirements](#requirements-host--image)), so the caption fetch is **one** request
     for one language — and is skipped entirely when the metadata shows no usable track.

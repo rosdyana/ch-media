@@ -299,6 +299,35 @@ async function downloadAudioWithClientFallback(url, tmpDir, ffmpegArgs) {
   throw lastError;
 }
 
+/**
+ * Result shape shared by the transcript path and the description-only path.
+ * `extraMeta` is merged last; the transcript path passes none, so its keys and
+ * their order are unchanged.
+ */
+function buildTranscribeResult({ url, title, description, meta, language, source, text, hasTranscript, extraMeta }) {
+  return {
+    url,
+    title,
+    text,
+    language,
+    source,
+    meta: {
+      description,
+      uploader: meta.uploader || meta.channel || null,
+      channelId: meta.channel_id || null,
+      viewCount: meta.view_count ?? null,
+      likeCount: meta.like_count ?? null,
+      duration: meta.duration ?? null,
+      uploadDate: meta.upload_date || null,
+      videoId: meta.id || null,
+      captionLanguage: language,
+      hasTranscript,
+      transcriptSource: source,
+      ...(extraMeta || {}),
+    },
+  };
+}
+
 /** Fetch metadata + captions (with Whisper ASR fallback) for one video URL. */
 async function transcribeYoutube(url) {
   // 1. Metadata — best-effort, but now load-bearing: it tells us which caption
@@ -497,6 +526,35 @@ async function transcribeYoutube(url) {
     // including a rate-limited audio download, which used to surface as a
     // permanent 422 and invite no retry.
     const rateLimited = metaRateLimited || captionRateLimited || asrRateLimited;
+
+    // ASR ran cleanly and found no speech (or the audio is over the duration cap),
+    // and the metadata gives us a real title and description. Product demos with
+    // no narration land here: the description usually names the model and specs,
+    // so return it as the content instead of failing. Anything involving an error,
+    // a rate limit or an empty description still fails as before.
+    if (!rateLimited && !metaError && !asrError && (asrAttempted || asrSkipReason) && description.trim()) {
+      const noTranscriptReason = reasons.join('; ');
+      console.log(`[media] no transcript for ${url}; returning title + description (${noTranscriptReason})`);
+      const transcriptLine = asrSkipReason
+        ? 'Transcript: none (no captions; audio too long to transcribe).'
+        : 'Transcript: none (no captions and no detectable speech in the video).';
+      const text = [title && `Title: ${title}`, `Description: ${description}`, transcriptLine]
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, cfg.MAX_TRANSCRIPT_CHARS);
+      return buildTranscribeResult({
+        url,
+        title,
+        description,
+        meta,
+        language: meta.language || null,
+        source: 'description',
+        text,
+        hasTranscript: false,
+        extraMeta: { noTranscriptReason },
+      });
+    }
+
     throw new MediaError(`No usable transcript — ${reasons.join('; ')}`, {
       statusCode: rateLimited ? 429 : 422,
       retryable: rateLimited,
@@ -508,26 +566,16 @@ async function transcribeYoutube(url) {
     .join('\n\n')
     .slice(0, cfg.MAX_TRANSCRIPT_CHARS);
 
-  return {
+  return buildTranscribeResult({
     url,
     title,
-    text,
+    description,
+    meta,
     language,
     source,
-    meta: {
-      description,
-      uploader: meta.uploader || meta.channel || null,
-      channelId: meta.channel_id || null,
-      viewCount: meta.view_count ?? null,
-      likeCount: meta.like_count ?? null,
-      duration: meta.duration ?? null,
-      uploadDate: meta.upload_date || null,
-      videoId: meta.id || null,
-      captionLanguage: language,
-      hasTranscript: true,
-      transcriptSource: source,
-    },
-  };
+    text,
+    hasTranscript: true,
+  });
 }
 
 module.exports = {
