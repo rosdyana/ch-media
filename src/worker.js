@@ -13,6 +13,8 @@ const { MediaError, checkJsRuntime } = require('./ytdlp');
 const { transcribeYoutube, youtubeVideoId } = require('./youtube');
 const { transcribeUploadedAudio } = require('./audio');
 const { setCachedTranscript } = require('./cache');
+const asr = require('./asr');
+const azureAsr = require('./azureAsr');
 
 async function processJob(job) {
   switch (job.name) {
@@ -69,6 +71,10 @@ worker.on('error', (err) => {
 
 if (require.main === module) {
   checkJsRuntime();
+  console.log(`[media-worker] ASR: ${asr.describeAsr()}`);
+  if (cfg.ASR_PROVIDER === 'azure' && !azureAsr.isAzureConfigured()) {
+    console.warn('[media-worker] ASR_PROVIDER=azure but AZURE_ASR_URL/AZURE_ASR_API_KEY are not both set');
+  }
 
   const shutdown = (signal) => {
     console.log(`[media-worker] ${signal} received, shutting down`);

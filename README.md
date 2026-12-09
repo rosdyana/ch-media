@@ -97,7 +97,7 @@ The actual yt-dlp/ffmpeg/whisper.cpp work runs in a separate worker process
 HTTP request — poll `GET /jobs/:id` until it reports `done` or `failed`. `/youtube/search`
 stays synchronous — it's a fast metadata lookup, not worth a queue round-trip.
 
-- `GET  /health` → `{ status, asrEnabled }`
+- `GET  /health` → `{ status, asrEnabled, asrProvider }` (`asrProvider` is `local` or `azure`)
 - `POST /youtube/search` `{ keyword, max? }` → `{ data: [{ url, title }] }` (yt-dlp
   `ytsearch`) — synchronous, not queued.
 - `POST /youtube/transcribe` `{ url }` → `202 { jobId, status: "queued" }`
@@ -128,7 +128,7 @@ stays synchronous — it's a fast metadata lookup, not worth a queue round-trip.
     (see [Requirements](#requirements-host--image)), so the caption fetch is **one** request
     for one language — and is skipped entirely when the metadata shows no usable track.
   - Falls back to downloading the audio (16 kHz mono WAV via yt-dlp's ffmpeg postprocessor)
-    and transcribing with whisper.cpp when there's still no transcript **and**
+    and transcribing with the ASR provider (Azure, or whisper.cpp; see [ASR](#asr-speech-to-text)) when there's still no transcript **and**
     `ASR_ENABLED=true` **and** captions are genuinely unavailable — none exist, or yt-dlp
     failed for a reason a retry wouldn't fix (bot-detection, geo-block). A **rate limit is
     not** such a reason: see the 429 note below.
@@ -143,7 +143,7 @@ stays synchronous — it's a fast metadata lookup, not worth a queue round-trip.
   - Max size `UPLOAD_MAX_BYTES` (default 50MB) → **413** if exceeded (checked synchronously
     on upload, before anything is queued).
   - Allowed extensions `UPLOAD_ALLOWED_EXTENSIONS` (default `.mp3,.wav,.m4a,.ogg,.webm,.flac`) → **415** if not allowed (also checked synchronously).
-  - Converts to 16 kHz mono WAV via ffmpeg, then transcribes with whisper.cpp — no captions fallback, so ASR must be configured (`ASR_ENABLED=true` + `WHISPER_MODEL_PATH`) or the initial request returns **503** before anything is queued.
+  - Converts to 16 kHz mono WAV via ffmpeg, then transcribes with the ASR provider — no captions fallback, so ASR must be configured (`ASR_ENABLED=true` + the provider's variables, see [ASR](#asr-speech-to-text)) or the initial request returns **503** before anything is queued. The 503 message names what is missing.
   - Also subject to `ASR_MAX_DURATION_SEC` → **422**. This route never knows a duration up
     front, so it's measured from the converted WAV (16 kHz mono s16 = 32000 bytes/s, no
     ffprobe needed). Note `UPLOAD_MAX_BYTES` alone doesn't bound this: 50MB of 128kbps MP3 is
@@ -173,14 +173,105 @@ stays synchronous — it's a fast metadata lookup, not worth a queue round-trip.
 
 A ready-to-import Postman collection + local environment live in [`postman/`](postman/).
 
+## ASR (speech-to-text)
+
+Audio with no captions is transcribed by one of two providers, chosen by `ASR_PROVIDER`:
+
+| `ASR_PROVIDER` | What runs | Notes |
+| --- | --- | --- |
+| `local` (default) | whisper.cpp on this host (`WHISPER_CPP_PATH`, `WHISPER_MODEL_PATH`) | CPU only; slow on the media host, so only small models fit the timeout |
+| `azure` | An Azure OpenAI transcription deployment, called over HTTPS | Audio is re-encoded to 48 kbps mono MP3 and sent in chunks of `AZURE_ASR_CHUNK_SEC` |
+
+**Fallback.** With `ASR_PROVIDER=azure` and `ASR_FALLBACK_LOCAL=true` (default), any Azure failure
+(credentials, endpoint, retries exhausted, timeout) falls back to local whisper, but only if the
+audio fits the local cap `ASR_MAX_DURATION_SEC`. A fallback result is reported as `provider: "local"`
+in the logs. If the fallback is skipped or also fails, the error reads
+`azure: <reason>; local fallback: <reason>` and keeps the Azure error's status and `retryable` flag.
+With `ASR_FALLBACK_LOCAL=false`, the Azure error is returned unchanged.
+
+**Azure errors.** 401/403 → status 500 "rejected the credentials"; 404 → status 500 "endpoint/deployment
+not found" (check the deployment name and `api-version`); other 4xx → 422 with Azure's message; 429,
+5xx, network errors and timeouts are retried up to `AZURE_ASR_MAX_RETRIES` times (honouring
+`Retry-After` up to 60 s, else exponential backoff from `YTDLP_BACKOFF_MS`), then 503 with
+`retryable: true`. Error messages never contain the API key or the URL's query string.
+
+**Environment variables**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ASR_PROVIDER` | `local` | `local` or `azure` |
+| `ASR_FALLBACK_LOCAL` | `true` | With `azure`: fall back to local whisper when Azure fails and the audio fits the local cap |
+| `AZURE_ASR_URL` | (empty) | Full transcription POST URL, used as-is. Example: `https://<resource>.openai.azure.com/openai/deployments/gpt-transcribe/audio/transcriptions?api-version=2025-03-01-preview`. A Foundry v1 URL (`…/openai/v1/audio/transcriptions`) also works if `AZURE_ASR_MODEL` is set |
+| `AZURE_ASR_API_KEY` | (empty) | Sent as the `api-key` header. Never logged |
+| `AZURE_ASR_MODEL` | (empty) | Optional `model` form field, sent only when set. Logs show this value, or the deployment name from the URL when unset |
+| `AZURE_ASR_TIMEOUT_MS` | `300000` | Per HTTP request (one per chunk) |
+| `AZURE_ASR_CONCURRENCY` | `2` | Transcriptions running against Azure at once, per process |
+| `AZURE_ASR_MAX_DURATION_SEC` | `7200` | Refuse Azure ASR for longer audio (422). `0` = no cap |
+| `AZURE_ASR_CHUNK_SEC` | `600` | Chunk length. Each chunk must stay under Azure's 25 MB limit (600 s at 48 kbps is about 3.6 MB) |
+| `AZURE_ASR_MAX_RETRIES` | `3` | Retries per chunk on 429, 5xx, network errors and timeouts |
+| `ASR_MAX_DURATION_SEC` | `1200` | Local whisper cap (also the fallback cap). `0` = no cap |
+| `ASR_TIMEOUT_MS` | `1800000` | Local whisper timeout |
+| `WHISPER_MODEL_PATH` | (empty) | Local model file. Required for `local`, and for the fallback |
+
+`ASR_PROVIDER` unset gives the previous behaviour exactly (local whisper only).
+
+**Measured local speeds.** Realtime factor = seconds of audio processed per wall-clock second, measured
+on the GCP e2-standard-2 media host (1 physical core, shared with other containers) with `-t 2` and
+greedy decoding. The success path logs the same figure as `Nx realtime`.
+
+| Model | Realtime factor | 9-minute video (539 s) |
+| --- | --- | --- |
+| `large-v3-turbo` | ~0.1x | roughly 70–90 min, which exceeds the 30-minute timeout |
+| `small` (image default) | ~1x | ~9 min |
+| `base` | ~4x | ~2 min |
+
+**Rule for `ASR_MAX_DURATION_SEC`.** Local audio of `D` seconds takes `D / X` wall seconds at realtime
+factor `X`, so `ASR_MAX_DURATION_SEC / X` must fit inside `ASR_TIMEOUT_MS`. At `small` (X ≈ 1) and a
+30-minute timeout, 1200 leaves margin. Re-measure with the logged `Nx realtime` before raising either
+value. For `large-v3-turbo` the cap would be about 180 s, which is why it is not the default.
+
+**Example `.env` block** (paste into `.env.example` and `.env` on each host):
+
+```bash
+# ── ASR: Azure OpenAI transcription, local whisper.cpp fallback ───────────────
+ASR_ENABLED=true
+ASR_PROVIDER=local                  # set to "azure" in production (default: local)
+ASR_FALLBACK_LOCAL=true
+AZURE_ASR_URL=                      # https://<resource>.openai.azure.com/openai/deployments/gpt-transcribe/audio/transcriptions?api-version=2025-03-01-preview
+AZURE_ASR_API_KEY=                  # secret — never commit
+AZURE_ASR_MODEL=                    # optional; not needed with the deployment URL above
+AZURE_ASR_TIMEOUT_MS=300000
+AZURE_ASR_CONCURRENCY=2
+AZURE_ASR_MAX_DURATION_SEC=7200     # 0 = no cap
+AZURE_ASR_CHUNK_SEC=600
+AZURE_ASR_MAX_RETRIES=3
+ASR_MAX_DURATION_SEC=1200           # local fallback cap (small model on e2-standard-2)
+ASR_TIMEOUT_MS=1800000
+WHISPER_MODEL=small                 # Docker build/compose only: which bundled ggml model
+```
+
+**Rollout**
+
+1. Push to `main`; CI builds the image.
+2. On the server, in `.env`: set `ASR_PROVIDER=azure`, `AZURE_ASR_URL=<deployment URL>`,
+   `AZURE_ASR_API_KEY=<key>` (`AZURE_ASR_MODEL` is not needed with the deployment URL),
+   `WHISPER_MODEL=small` (or remove the line), and `ASR_MAX_DURATION_SEC=1200` (it was 3200).
+3. Run `docker compose pull && docker compose up -d`.
+4. Check that `GET /health` reports `"asrProvider": "azure"`, and that the worker log shows
+   `ASR: azure(gpt-transcribe) → local fallback`.
+5. Smoke test: re-run `POST /youtube/transcribe {"url":"https://www.youtube.com/watch?v=3ADl_hBAYCU","force":true}`,
+   poll `GET /jobs/yt-3ADl_hBAYCU`, and look for the `[media] azure asr: … realtime` line in the worker log.
+
 ## Requirements (host / image)
 
 - Node ≥ 22 (also yt-dlp's JS runtime — yt-dlp rejects Node 20 as "unsupported")
 - Redis ≥ 6 reachable at `REDIS_URL` — the job queue's broker + result store
 - `yt-dlp` on `PATH` (or `YTDLP_PATH`)
 - `ffmpeg` on `PATH` (or `FFMPEG_PATH`) — needed for audio extraction + resample
-- For ASR: `whisper.cpp` CLI (`WHISPER_CPP_PATH`) + a model file (`WHISPER_MODEL_PATH`),
-  then set `ASR_ENABLED=true`
+- For ASR: set `ASR_ENABLED=true`, then either Azure OpenAI transcription (`ASR_PROVIDER=azure` +
+  `AZURE_ASR_URL` + `AZURE_ASR_API_KEY`; ffmpeg is used to chunk the audio) or local whisper.cpp
+  (`WHISPER_CPP_PATH` + a model file at `WHISPER_MODEL_PATH`, also the fallback when Azure fails).
+  See [ASR](#asr-speech-to-text).
 - If yt-dlp starts failing every request with `Sign in to confirm you're not a bot`, YouTube is
   bot-detecting this host's IP — the ASR fallback can't help since it downloads audio via
   yt-dlp too, so the same block applies. Fix it at the source: set `YTDLP_COOKIES` (path to a
@@ -244,7 +335,8 @@ A ready-to-import Postman collection + local environment live in [`postman/`](po
   don't wait on it — they'd otherwise stretch a single job across minutes before it could report
   the retryable 429 its caller is waiting for. Note the cooldown is per-process: the API
   (`/youtube/search`) and the worker keep separate state.
-- **ASR is capped by `ASR_MAX_DURATION_SEC`** (default 1200s), checked against the metadata's
+- **Local ASR is capped by `ASR_MAX_DURATION_SEC`** (default 1200s; Azure has its own
+  `AZURE_ASR_MAX_DURATION_SEC`, see [ASR](#asr-speech-to-text)), checked against the metadata's
   duration *before* the audio is downloaded, and again from the WAV's size for the upload route.
   Audio that can't finish inside `ASR_TIMEOUT_MS` costs the entire timeout and returns nothing, so
   the download is wasted too. whisper.cpp also now runs greedy (`ASR_BEAM_SIZE`/`ASR_BEST_OF`
@@ -576,7 +668,7 @@ Prefer building on this host instead (e.g. no GitHub Actions access, or iteratin
 locally)? `build: .` is still there in `docker-compose.yml` for exactly that:
 
 ```bash
-docker compose build          # builds whisper.cpp + downloads the ggml model (~large-v3-turbo by default)
+docker compose build          # builds whisper.cpp + downloads the ggml model (small by default, the local fallback)
 docker compose up -d
 ```
 
@@ -599,7 +691,7 @@ build alike — a plain rebuild reuses those layers rather than re-fetching eith
 Trigger **Run workflow** with **Bypass the build cache** checked when you actually
 want the current whisper.cpp/yt-dlp baked in.
 
-To use a smaller/faster-to-build Whisper model than the `large-v3-turbo` default,
+To use a different Whisper model than the `small` default (the local fallback; see [ASR](#asr-speech-to-text)),
 it needs a different build arg — the GHCR image the workflow pushes always uses the
 Dockerfile's default, so this only applies if you're building (Option B above), or if
 you edit `docker-publish.yml`'s build step to add `build-args: WHISPER_MODEL=base.en`

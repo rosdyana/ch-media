@@ -75,6 +75,26 @@ module.exports = {
   COOLDOWN_MS: num(process.env.YTDLP_COOLDOWN_MS, 60_000),
   COOLDOWN_MAX_MS: num(process.env.YTDLP_COOLDOWN_MAX_MS, 600_000),
 
+  // ASR provider: 'local' runs whisper.cpp (WHISPER_MODEL_PATH); 'azure' sends audio to an
+  // Azure OpenAI transcription deployment (AZURE_ASR_*), falling back to local whisper when
+  // ASR_FALLBACK_LOCAL is on. See src/asr.js.
+  ASR_PROVIDER: (process.env.ASR_PROVIDER || 'local').trim().toLowerCase(),
+  ASR_FALLBACK_LOCAL: bool(process.env.ASR_FALLBACK_LOCAL, true),
+  // Full transcription URL, used as-is (deployment name and api-version are in the path/query).
+  AZURE_ASR_URL: process.env.AZURE_ASR_URL || '',
+  AZURE_ASR_API_KEY: process.env.AZURE_ASR_API_KEY || '',
+  // Optional `model` form field. Only needed for Foundry v1 style URLs without a deployment.
+  AZURE_ASR_MODEL: process.env.AZURE_ASR_MODEL || '',
+  // Per HTTP request to Azure (one request per audio chunk).
+  AZURE_ASR_TIMEOUT_MS: num(process.env.AZURE_ASR_TIMEOUT_MS, 300_000),
+  AZURE_ASR_CONCURRENCY: num(process.env.AZURE_ASR_CONCURRENCY, 2),
+  // Refuse Azure ASR for audio longer than this. 0 = no cap.
+  AZURE_ASR_MAX_DURATION_SEC: intOr(process.env.AZURE_ASR_MAX_DURATION_SEC, 7200),
+  // Audio is re-encoded to 48 kbps mono MP3 and split into chunks this long (Azure caps a file at 25 MB).
+  AZURE_ASR_CHUNK_SEC: num(process.env.AZURE_ASR_CHUNK_SEC, 600),
+  // Retries per chunk on 429, 5xx, network errors and timeouts. 0 = no retries.
+  AZURE_ASR_MAX_RETRIES: intOr(process.env.AZURE_ASR_MAX_RETRIES, 3),
+
   // ASR (Whisper) fallback
   ASR_ENABLED: process.env.ASR_ENABLED === 'true' || process.env.ASR_ENABLED === '1',
   ASR_CONCURRENCY: num(process.env.ASR_CONCURRENCY, 1),
@@ -90,11 +110,13 @@ module.exports = {
   // modest accuracy cost. Set both back to 5 to restore upstream behaviour.
   ASR_BEAM_SIZE: num(process.env.ASR_BEAM_SIZE, 1),
   ASR_BEST_OF: num(process.env.ASR_BEST_OF, 1),
-  // Refuse ASR for audio this long *before* downloading it. Transcribing more than we can
-  // finish inside ASR_TIMEOUT_MS costs the full timeout and returns nothing, which is how a
-  // 26-minute video burned 30 minutes of CPU for zero output. 20 min is what large-v3-turbo
-  // on ~2 cores can plausibly manage in the default 30-minute timeout; the success path logs
-  // the measured realtime factor so this can be retuned from data.
+  // Refuse local whisper.cpp ASR for audio this long *before* downloading it. Transcribing more
+  // than we can finish inside ASR_TIMEOUT_MS costs the full timeout and returns nothing, which
+  // is how a 26-minute video burned 30 minutes of CPU for zero output. Measured on the GCP
+  // e2-standard-2 media host with -t 2 greedy decoding: large-v3-turbo ~0.1x realtime, small
+  // ~1x, base ~4x. The default 1200 lets `small` (the image's default model) finish inside the
+  // 30-minute ASR_TIMEOUT_MS. Rule: ASR_MAX_DURATION_SEC / realtime factor must fit inside
+  // ASR_TIMEOUT_MS, so re-measure (the success path logs "Nx realtime") before raising it.
   ASR_MAX_DURATION_SEC: intOr(process.env.ASR_MAX_DURATION_SEC, 1200),
   // Escape hatch: "true" restores the old behaviour of running ASR even when captions
   // failed only because YouTube rate-limited us. Off by default — a 429 says nothing about

@@ -30,7 +30,7 @@ x-app: &app
     YTDLP_PATH: /usr/local/bin/yt-dlp
     FFMPEG_PATH: /usr/bin/ffmpeg
     WHISPER_CPP_PATH: /usr/local/bin/whisper-cli
-    WHISPER_MODEL_PATH: /opt/whisper-models/ggml-${WHISPER_MODEL:-large-v3-turbo}.bin
+    WHISPER_MODEL_PATH: /opt/whisper-models/ggml-${WHISPER_MODEL:-small}.bin
   # yt-dlp cookies (README → Docker). Create ./cookies.txt on the host BEFORE
   # `up` — if it's missing, Docker creates a *directory* by that name. No `:ro`:
   # yt-dlp rewrites the file on exit and fails the whole call if it can't, so it

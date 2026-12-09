@@ -11,6 +11,7 @@ const { runUpload } = require('./upload');
 const { searchYoutube, youtubeVideoId } = require('./youtube');
 const { enqueueJob, enqueueDedupedJob, getJob, JOB_NAMES } = require('./queue');
 const { hasCachedTranscript, getCachedTranscript, deleteCachedTranscript } = require('./cache');
+const asr = require('./asr');
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -41,7 +42,12 @@ const handle = (fn) => (req, res) => {
 };
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', asrEnabled: cfg.ASR_ENABLED, timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    asrEnabled: cfg.ASR_ENABLED,
+    asrProvider: cfg.ASR_PROVIDER,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // POST /youtube/search { keyword, max } — synchronous; it's a fast metadata
@@ -117,8 +123,8 @@ app.post(
     if (!cfg.ASR_ENABLED) {
       throw new MediaError('Audio transcription is disabled (ASR_ENABLED=false).', { statusCode: 503 });
     }
-    if (!cfg.WHISPER_MODEL_PATH) {
-      throw new MediaError('Audio transcription is unavailable (WHISPER_MODEL_PATH is not set).', { statusCode: 503 });
+    if (!asr.isAsrConfigured()) {
+      throw new MediaError(`Audio transcription is unavailable (${asr.missingAsrConfig()}).`, { statusCode: 503 });
     }
     let jobEnqueued = false;
     try {
@@ -189,7 +195,10 @@ app.get(
 // Only bind a port when run directly (so tests can require the app).
 if (require.main === module) {
   const server = app.listen(cfg.PORT, cfg.HOST, () => {
-    console.log(`[media] CH Media Service listening on http://${cfg.HOST}:${cfg.PORT} (ASR ${cfg.ASR_ENABLED ? 'on' : 'off'})`);
+    console.log(
+      `[media] CH Media Service listening on http://${cfg.HOST}:${cfg.PORT} ` +
+        `(ASR ${cfg.ASR_ENABLED ? 'on' : 'off'}, provider ${cfg.ASR_PROVIDER})`,
+    );
   });
   checkJsRuntime();
 

@@ -1,8 +1,13 @@
 # syntax=docker/dockerfile:1
 
-# Model baked into the image at build time — override with
-# `docker build --build-arg WHISPER_MODEL=base.en .` for a smaller/faster build.
-ARG WHISPER_MODEL=large-v3-turbo
+# Local whisper.cpp model baked into the image at build time. This is the FALLBACK
+# ASR (ASR_PROVIDER=azure sends audio to Azure first; see README "ASR"). Measured on the
+# GCP e2-standard-2 media host, -t 2 greedy, realtime factor:
+#   large-v3-turbo ~0.1x (a 9-min video needs roughly 70-90 min: too slow for ASR_TIMEOUT_MS)
+#   small          ~1x   (default: fits ASR_MAX_DURATION_SEC=1200 inside a 30-min timeout)
+#   base           ~4x
+# Override with `docker build --build-arg WHISPER_MODEL=base .` if you need a faster build.
+ARG WHISPER_MODEL=small
 # Node is also yt-dlp's JS runtime for YouTube's player challenge (we pass
 # --js-runtimes node). yt-dlp 2026.10 reports Node 20 as "unsupported" and
 # silently runs without it, so every video fell back to degraded clients that

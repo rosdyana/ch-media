@@ -14,7 +14,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const cfg = require('./config');
 const ytdlp = require('./ytdlp');
-const whisper = require('./whisper');
+const asr = require('./asr');
 const { MediaError, commonArgs } = ytdlp;
 
 /** Parse a yt-dlp json3 caption file into plain transcript text. */
@@ -429,31 +429,32 @@ async function transcribeYoutube(url) {
     if (!transcript.trim() && cfg.ASR_ENABLED) {
       // Check feasibility *before* downloading: audio we can't finish costs the
       // whole timeout and yields nothing, so the download is pure waste too.
-      const feasible = whisper.asrFeasibility(durationSec);
+      const feasible = asr.asrFeasibility(durationSec);
       if (!feasible.ok) {
         asrSkipReason = feasible.reason;
-        console.warn(`[media] skipping Whisper ASR for ${url}: ${feasible.reason}`);
+        console.warn(`[media] skipping ASR for ${url}: ${feasible.reason}`);
       } else {
         asrAttempted = true;
-        console.log(`[media] no transcript yet for ${url}; attempting Whisper ASR`);
+        console.log(`[media] no transcript yet for ${url}; attempting ASR`);
         try {
           const ffmpegArgs = cfg.FFMPEG_PATH && cfg.FFMPEG_PATH !== 'ffmpeg' ? ['--ffmpeg-location', cfg.FFMPEG_PATH] : [];
           await downloadAudioWithClientFallback(url, tmpDir, ffmpegArgs);
           const wav = (await fsp.readdir(tmpDir)).find((n) => n.endsWith('.wav'));
           if (!wav) throw new MediaError('Audio extraction produced no WAV file.', { statusCode: 502 });
-          const asr = await whisper.transcribeAudio(path.join(tmpDir, wav), tmpDir, {
+          const asrResult = await asr.transcribe(path.join(tmpDir, wav), tmpDir, {
             lang: asrLangHint(meta, tracks),
             durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
           });
-          if (asr.text.trim()) {
-            transcript = asr.text;
-            language = asr.language || 'asr';
+          if (asrResult.text.trim()) {
+            transcript = asrResult.text;
+            language = asrResult.language || 'asr';
             source = 'asr';
+            console.log(`[media] ASR (${asrResult.provider}) produced a transcript for ${url}`);
           }
         } catch (err) {
           asrError = err.message;
           asrRateLimited = wasRateLimited(err);
-          console.warn(`[media] Whisper ASR failed for ${url}: ${err.message}`);
+          console.warn(`[media] ASR failed for ${url}: ${err.message}`);
         }
       }
     }
